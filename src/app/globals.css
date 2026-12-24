@@ -1,0 +1,41 @@
+@import "tailwindcss";
+
+@theme inline {
+  --font-sans: var(--font-plus-jakarta), system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --color-cream: #faf8f5;
+  --color-sand: #f2eee7;
+  --color-line: #e7e3dc;
+  --color-ink: #141413;
+  --color-ink-muted: #57534e;
+  --color-saffron: #ea580c;
+  --color-saffron-dark: #c2410c;
+}
+
+:root {
+  color-scheme: light;
+}
+
+html {
+  scroll-behavior: smooth;
+}
+
+body {
+  background-color: #faf8f5;
+  color: #141413;
+}
+
+/* Subtle custom scrollbars for chat & cart panels */
+.nice-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+.nice-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+.nice-scroll::-webkit-scrollbar-thumb {
+  background: #d6d1c7;
+  border-radius: 9999px;
+}
+.nice-scroll::-webkit-scrollbar-thumb:hover {
+  background: #b8b1a4;
+}
