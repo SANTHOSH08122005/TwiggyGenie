@@ -128,6 +128,15 @@ export function OrderPreviewModal({
             <p className="mt-0.5 text-sm text-[#57534E]">
               {preview.restaurant.name} · {preview.restaurant.city}
             </p>
+            {preview.recipient?.type === "other" && (
+              <p className="mt-1 inline-flex rounded-full bg-amber-50 px-2.5 py-0.5 text-xs font-semibold text-amber-900">
+                For: {preview.recipient.name ?? "someone else"} ·{" "}
+                {preview.recipient.diet} ·{" "}
+                {preview.recipient.allergens.length > 0
+                  ? `avoid: ${preview.recipient.allergens.join(", ")}`
+                  : "no allergies confirmed"}
+              </p>
+            )}
           </div>
           <button
             type="button"

@@ -23,6 +23,15 @@ export interface ClientCartItem {
   prep_minutes: number;
 }
 
+export interface ClientRecipient {
+  type: "self" | "other";
+  name: string | null;
+  diet: "veg" | "jain" | "eggetarian" | "nonveg";
+  allergens: string[];
+  allergies_confirmed: boolean;
+  uses_account_profile: boolean;
+}
+
 export interface ClientCartSnapshot {
   is_empty: boolean;
   restaurant: {
@@ -45,6 +54,7 @@ export interface ClientCartSnapshot {
   exceeds_user_budget: boolean;
   unverified_allergens: string[];
   safety_warnings: string[];
+  recipient?: ClientRecipient;
   cart_version: number;
   has_active_confirmation: boolean;
 }
@@ -76,6 +86,7 @@ export interface ClientOrderPreview {
   eta_is_estimate: true;
   eta_label: string;
   delivery_address: string;
+  recipient?: ClientRecipient;
   requires_high_value_confirmation: boolean;
   warnings: string[];
   next_step: string;
@@ -116,6 +127,7 @@ export interface ClientOrderSummary {
   eta_label: string;
   eta_remaining_minutes: number | null;
   delivery_address: string;
+  recipient?: ClientRecipient;
   high_value_confirmed: boolean;
   can_cancel: boolean;
   display_timezone?: string;

@@ -1,7 +1,7 @@
 import type { Prisma, User } from "@prisma/client";
 import type { Diet, VegType } from "@/lib/constants";
 import type { AddToCartInput } from "@/lib/schemas/commerce";
-import { prisma } from "@/server/db";
+import { DB_TX_OPTIONS, prisma } from "@/server/db";
 import { DomainError } from "@/server/domain/errors";
 import {
   calculateCartEtaMinutes,
@@ -11,10 +11,15 @@ import {
   type EtaBasis,
 } from "@/server/domain/eta";
 import {
+  areRecipientsEquivalent,
   assertDishAllowed,
   assertRestaurantOpen,
+  buildRecipientFromRecord,
+  evaluateDishForUser,
   getSafetyWarningsForUser,
   requiresHighValueConfirmation,
+  resolveRecipientContext,
+  type ResolvedRecipient,
 } from "@/server/domain/guardrails";
 import {
   hasActiveConfirmation,
@@ -56,14 +61,40 @@ export interface CartSnapshot {
   exceeds_user_budget: boolean;
   unverified_allergens: string[];
   safety_warnings: string[];
+  recipient: ResolvedRecipient;
   cart_version: number;
   has_active_confirmation: boolean;
 }
 
+const RESET_RECIPIENT_DATA = {
+  recipientType: "self" as const,
+  recipientName: null,
+  recipientDiet: null,
+  recipientAllergens: [] as string[],
+  recipientAllergiesConfirmed: true,
+};
+
+function recipientToCartData(recipient: ResolvedRecipient) {
+  if (recipient.type === "self") {
+    return { ...RESET_RECIPIENT_DATA };
+  }
+  return {
+    recipientType: "other",
+    recipientName: recipient.name,
+    recipientDiet: recipient.diet,
+    recipientAllergens: [...recipient.allergens],
+    recipientAllergiesConfirmed: recipient.allergies_confirmed,
+  };
+}
+
 function emptyCartSnapshot(user: User, cartVersion = 0): CartSnapshot {
   const coords = resolveUserCoordinates(user);
+  const recipient = resolveRecipientContext({
+    accountUser: { diet: user.diet as Diet, allergens: user.allergens },
+    recipient: { type: "self" },
+  });
   const { unverified_allergens, safety_warnings } = getSafetyWarningsForUser(
-    user.allergens
+    recipient.allergens
   );
   return {
     is_empty: true,
@@ -79,6 +110,7 @@ function emptyCartSnapshot(user: User, cartVersion = 0): CartSnapshot {
     exceeds_user_budget: false,
     unverified_allergens,
     safety_warnings,
+    recipient,
     cart_version: cartVersion,
     has_active_confirmation: false,
   };
@@ -86,7 +118,8 @@ function emptyCartSnapshot(user: User, cartVersion = 0): CartSnapshot {
 
 export async function buildCartSnapshotInTx(
   tx: Prisma.TransactionClient,
-  user: User
+  user: User,
+  options?: { knownHasActiveConfirmation?: boolean }
 ): Promise<CartSnapshot> {
   const cart = await tx.cart.findUnique({
     where: { userId: user.id },
@@ -130,15 +163,22 @@ export async function buildCartSnapshotInTx(
     travel.travel_minutes
   );
 
-  const { unverified_allergens, safety_warnings } = getSafetyWarningsForUser(
-    user.allergens
-  );
-  const activeConfirm = await hasActiveConfirmation(
-    tx,
-    user.id,
-    cart.id,
-    cart.version
-  );
+  const recipient = buildRecipientFromRecord(cart, {
+    diet: user.diet as Diet,
+    allergens: user.allergens,
+  });
+  const { unverified_allergens, safety_warnings: baseWarnings } =
+    getSafetyWarningsForUser(recipient.allergens);
+  const safety_warnings = [...baseWarnings];
+  if (recipient.type === "other" && !recipient.allergies_confirmed) {
+    safety_warnings.push(
+      `Recipient allergies for ${recipient.name ?? "the recipient"} have not been confirmed yet.`
+    );
+  }
+  const activeConfirm =
+    options?.knownHasActiveConfirmation !== undefined
+      ? options.knownHasActiveConfirmation
+      : await hasActiveConfirmation(tx, user.id, cart.id, cart.version);
 
   return {
     is_empty: false,
@@ -162,13 +202,17 @@ export async function buildCartSnapshotInTx(
       user.defaultBudget != null && totalInr > user.defaultBudget,
     unverified_allergens,
     safety_warnings,
+    recipient,
     cart_version: cart.version,
     has_active_confirmation: activeConfirm,
   };
 }
 
 export async function viewCart(user: User): Promise<CartSnapshot> {
-  return prisma.$transaction((tx) => buildCartSnapshotInTx(tx, user));
+  return prisma.$transaction(
+    (tx) => buildCartSnapshotInTx(tx, user),
+    DB_TX_OPTIONS
+  );
 }
 
 export async function clearCart(user: User): Promise<CartSnapshot> {
@@ -179,17 +223,20 @@ export async function clearCart(user: User): Promise<CartSnapshot> {
     }
 
     await tx.cartItem.deleteMany({ where: { cartId: cart.id } });
-    await tx.cart.update({
+    const updatedCart = await tx.cart.update({
       where: { id: cart.id },
       data: {
         restaurantId: null,
+        ...RESET_RECIPIENT_DATA,
         version: { increment: 1 },
       },
+      select: { version: true },
     });
     await supersedePendingConfirmations(tx, user.id);
 
-    return buildCartSnapshotInTx(tx, user);
-  });
+    // Avoid redundant re-query inside tx; cart is empty and confirmations were just superseded.
+    return emptyCartSnapshot(user, updatedCart.version);
+  }, DB_TX_OPTIONS);
 }
 
 export async function mutateCartItem(
@@ -237,14 +284,18 @@ export async function mutateCartItem(
       await tx.cart.update({
         where: { id: cart.id },
         data: {
-          ...(remainingCount === 0 ? { restaurantId: null } : {}),
+          ...(remainingCount === 0
+            ? { restaurantId: null, ...RESET_RECIPIENT_DATA }
+            : {}),
           version: { increment: 1 },
         },
       });
       await supersedePendingConfirmations(tx, freshUser.id);
       return {
         action: "removed",
-        cart: await buildCartSnapshotInTx(tx, freshUser),
+        cart: await buildCartSnapshotInTx(tx, freshUser, {
+          knownHasActiveConfirmation: false,
+        }),
       };
     }
 
@@ -270,7 +321,58 @@ export async function mutateCartItem(
       );
     }
 
-    // Hard backend guardrails: restaurant open, allergen exclusion, diet compliance
+    const accountGuardrail = {
+      diet: freshUser.diet as Diet,
+      allergens: freshUser.allergens,
+    };
+
+    let cart = await tx.cart.findUnique({
+      where: { userId: freshUser.id },
+      include: { restaurant: true, items: { include: { dish: true } } },
+    });
+
+    if (!cart) {
+      cart = await tx.cart.create({
+        data: {
+          userId: freshUser.id,
+          restaurantId: null,
+          ...RESET_RECIPIENT_DATA,
+          version: 0,
+        },
+        include: { restaurant: true, items: { include: { dish: true } } },
+      });
+    }
+
+    const currentRecipient = buildRecipientFromRecord(cart, accountGuardrail);
+    const hasItems = cart.items.length > 0;
+    const isDifferentRestaurant =
+      hasItems &&
+      cart.restaurantId !== null &&
+      cart.restaurantId !== dish.restaurantId;
+
+    // Resolve recipient context:
+    // - Explicit input.recipient switches/sets the recipient (must have diet + allergies_confirmed for "other")
+    // - Omitted input.recipient preserves the active cart recipient when cart has items (multi-turn safety),
+    //   or defaults to account owner ("self") when cart is empty.
+    const targetRecipient = input.recipient
+      ? resolveRecipientContext({
+          accountUser: accountGuardrail,
+          recipient: input.recipient,
+          requireConfirmed: true,
+        })
+      : hasItems
+        ? resolveRecipientContext({
+            accountUser: accountGuardrail,
+            recipient: currentRecipient,
+            requireConfirmed: true,
+          })
+        : resolveRecipientContext({
+            accountUser: accountGuardrail,
+            recipient: { type: "self" },
+            requireConfirmed: true,
+          });
+
+    // Hard backend guardrails: restaurant open, allergen exclusion, diet compliance for the ACTUAL recipient
     assertRestaurantOpen(dish.restaurant);
     assertDishAllowed(
       {
@@ -282,32 +384,51 @@ export async function mutateCartItem(
         price: dish.price,
       },
       {
-        diet: freshUser.diet as Diet,
-        allergens: freshUser.allergens,
+        diet: targetRecipient.diet,
+        allergens: targetRecipient.allergens,
       }
     );
 
-    let cart = await tx.cart.findUnique({
-      where: { userId: freshUser.id },
-      include: { restaurant: true, items: true },
-    });
-
-    if (!cart) {
-      cart = await tx.cart.create({
-        data: {
-          userId: freshUser.id,
-          restaurantId: null,
-          version: 0,
-        },
-        include: { restaurant: true, items: true },
-      });
+    // Switching recipients while keeping existing cart items must re-validate
+    // EVERY remaining item against the new recipient's diet & allergen rules.
+    const recipientChanged =
+      hasItems && !areRecipientsEquivalent(currentRecipient, targetRecipient);
+    if (recipientChanged && !(isDifferentRestaurant && input.replace_cart)) {
+      const remainingItems = cart.items.filter(
+        (item) => item.dishId !== input.replace_dish_id
+      );
+      const conflicts: Array<{
+        dish_id: string;
+        dish_name: string;
+        blocked_reasons: string[];
+      }> = [];
+      for (const item of remainingItems) {
+        const evalRes = evaluateDishForUser({
+          dish: {
+            vegType: item.dish.vegType as VegType,
+            jainFriendly: item.dish.jainFriendly,
+            allergens: item.dish.allergens,
+          },
+          userDiet: targetRecipient.diet,
+          userAllergens: targetRecipient.allergens,
+        });
+        if (!evalRes.allowed) {
+          conflicts.push({
+            dish_id: item.dish.id,
+            dish_name: item.dish.name,
+            blocked_reasons: evalRes.blocked_reasons,
+          });
+        }
+      }
+      if (conflicts.length > 0) {
+        throw new DomainError(
+          "RECIPIENT_CART_CONFLICT",
+          `Cannot switch recipient to ${targetRecipient.name ?? targetRecipient.type} (${targetRecipient.diet}) because existing cart item(s) conflict with their restrictions: ${conflicts.map((c) => `${c.dish_id} ${c.dish_name} [${c.blocked_reasons.join(", ")}]`).join("; ")}. Clear the cart or remove conflicting items first.`,
+          422,
+          { conflicting_dishes: conflicts, target_recipient: targetRecipient }
+        );
+      }
     }
-
-    const hasItems = cart.items.length > 0;
-    const isDifferentRestaurant =
-      hasItems &&
-      cart.restaurantId !== null &&
-      cart.restaurantId !== dish.restaurantId;
 
     if (input.replace_dish_id) {
       const toReplace = cart.items.find(
@@ -375,6 +496,7 @@ export async function mutateCartItem(
         where: { id: cart.id },
         data: {
           restaurantId: dish.restaurantId,
+          ...recipientToCartData(targetRecipient),
           version: { increment: 1 },
         },
       });
@@ -382,7 +504,9 @@ export async function mutateCartItem(
 
       return {
         action: input.replace_dish_id === input.dish_id ? "updated" : "swapped",
-        cart: await buildCartSnapshotInTx(tx, freshUser),
+        cart: await buildCartSnapshotInTx(tx, freshUser, {
+          knownHasActiveConfirmation: false,
+        }),
       };
     }
 
@@ -440,6 +564,7 @@ export async function mutateCartItem(
       where: { id: cart.id },
       data: {
         restaurantId: dish.restaurantId,
+        ...recipientToCartData(targetRecipient),
         version: { increment: 1 },
       },
     });
@@ -447,9 +572,11 @@ export async function mutateCartItem(
 
     return {
       action: existingItem ? "updated" : "added",
-      cart: await buildCartSnapshotInTx(tx, freshUser),
+      cart: await buildCartSnapshotInTx(tx, freshUser, {
+        knownHasActiveConfirmation: false,
+      }),
     };
-  });
+  }, DB_TX_OPTIONS);
 }
 
 export async function updateCartItemQuantity(

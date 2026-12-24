@@ -86,7 +86,7 @@ We evaluated the proposed stack strictly on reliability, MCP SDK compatibility, 
 | **Validation** | **Zod** | **Keep.** Single source of truth for REST payloads, env vars, MCP tool input/output schemas, and AI SDK schemas. | Share Zod schemas in `src/lib/schemas/*` between API, MCP, tests, and frontend. |
 | **Password Hashing** | **Node `crypto.scrypt`** (built-in) | **Add (improvement).** Zero native C++ build headaches on Windows/Linux CI (unlike `bcrypt`), memory-hard, salted, constant-time verified via `timingSafeEqual`. | None—standard library. |
 | **Bearer Tokens** | **Opaque CSPRNG tokens (SHA-256 hashed in DB)** | **Add (improvement over stateless JWTs).** Evaluators get opaque tokens that are trivially revocable, auditable, bound directly to `User.id`, and immune to JWT secret rotation/algorithm confusion bugs. | Hash raw token with SHA-256 before storing (`token_hash`). Return raw token once at creation (`POST /api/eval/token`, login, or token management UI). |
-| **Testing & Evals** | **Vitest 3 + `tsx` eval script** | **Implemented.** Fast unit (`13` files, `100` tests) and integration (`6` files, `30` tests) suites for guardrails, confirmation races, MCP contract, agent resilience, grounding, and security hardening; standalone CLI eval runner (`evals/run-eval.ts`) writing timestamped JSON/Markdown reports (`40/40` verified). | Integration tests run against Neon PostgreSQL using isolated `isEvalUser` accounts that clean up after themselves without touching non-eval users. |
+| **Testing & Evals** | **Vitest 3 + `tsx` eval script** | **Implemented.** Fast unit (`14` files, `105` tests) and integration (`7` files, `34` tests) suites for guardrails, recipient-aware ordering, confirmation races, MCP contract, agent resilience, grounding, and security hardening; standalone CLI eval runner (`evals/run-eval.ts`) writing timestamped JSON/Markdown reports (`40/40` baseline, `38/40` latest with `2` upstream Gemini `429` provider failures and `0` task/safety failures). | Integration tests run against Neon PostgreSQL using isolated `isEvalUser` accounts that clean up after themselves without touching non-eval users. |
 | **Security Hardening** | **Next.js Headers + PG Rate Limits + Log Sanitizer** | **Implemented.** `next.config.ts` sets `poweredByHeader: false`, CSP, HSTS (prod), `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy`, `Permissions-Policy`, COOP/CORP, and overrides `postcss` to `8.5.35`. `src/server/auth/rate-limit.ts` uses atomic PostgreSQL buckets (`rate_limit_buckets`) with bounded in-memory fallback. `src/server/logging.ts` redacts credentials, tokens, and DB URLs. | CSP allows `'unsafe-inline'` for Next.js/Tailwind compatibility; reverse proxy must overwrite client-spoofed `x-forwarded-for`. |
 | **Hosting** | **Railway / Render (preferred for MCP) or Vercel** | **Improvement to evaluate carefully.** See [Section 15](#15-deployment-architecture): a persistent Node.js container avoids cold-start timeouts and SSE/MCP header quirks, while Vercel also works with stateless `/mcp`. | Verify public HTTPS `/mcp` with MCP Inspector **early** (right after M3), not on submission day. |
 
@@ -106,7 +106,7 @@ TwiggyGenie/
 │   └── intents.json
 ├── prisma/
 │   ├── schema.prisma                 # Database schema & indexes
-│   ├── migrations/                   # 3 versioned SQL migrations (init, phase2, phase6 rate limits)
+│   ├── migrations/                   # 4 versioned SQL migrations (init, phase2, phase6 rate limits, recipient-aware orders)
 │   └── seed.ts                       # Idempotent seed from dataset/*.json
 ├── public/
 │   └── images/                       # hero-spread.jpg, south-indian.jpg, biryani-feast.jpg
@@ -933,7 +933,12 @@ Executed inside a single `prisma.$transaction`:
 ## 10. Code-Level Safety & Prompt-Injection Defence
 
 ### Backend Diet Enforcement Matrix (`GuardrailService`)
-Enforced deterministically in backend domain services (`src/server/domain/guardrails.ts`) across `search_restaurants`, `get_menu`, `add_to_cart`, `preview_order`, and `place_order`—**never** relied upon solely in the AI prompt:
+Enforced deterministically in backend domain services (`src/server/domain/guardrails.ts`) across `search_restaurants`, `get_menu`, `add_to_cart`, `preview_order`, and `place_order`—**never** relied upon solely in the AI prompt.
+
+**Recipient-aware resolution (`resolveRecipientContext`):**
+- `recipient.type === "self"` (default): account owner's saved `diet` acts as a hard floor and saved `allergens` are always unioned (cannot loosen/drop).
+- `recipient.type === "other"`: applies **only** the recipient's explicit `diet` and `allergens` (never applies the account owner's saved profile and never modifies `users`). Mutating actions (`add_to_cart`, `preview_order`, `place_order`) hard-block with `RECIPIENT_DIET_REQUIRED` or `RECIPIENT_ALLERGIES_REQUIRED` unless `diet` is provided and `allergies_confirmed: true`. Read-only `search_restaurants` / `get_menu` permit browsing while emitting an unconfirmed-allergies warning.
+- Active recipient state is persisted on `Cart`, snapshotted onto `OrderConfirmation` (and hashed into `cartHash` when `type === "other"`) and `Order`, and reset to `"self"` when the cart is cleared, emptied, or ordered. Switching recipients mid-cart re-validates every remaining item and rejects conflicts with `RECIPIENT_CART_CONFLICT` (`422`).
 
 | User `diet` | Allowed `dishes.veg_type` | `dishes.jain_friendly` requirement | Blocked Dishes |
 |---|---|---|---|

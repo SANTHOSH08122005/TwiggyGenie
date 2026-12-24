@@ -134,6 +134,7 @@ export function executeGetMenu(ctx: McpRequestContext, args: unknown) {
       spice_min: raw.spice_min,
       spice_max: raw.spice_max,
       query: raw.query,
+      recipient: raw.recipient,
     });
     return getRestaurantMenu(ctx.user, restaurantId, query);
   });

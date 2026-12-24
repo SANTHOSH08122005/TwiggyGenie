@@ -14,7 +14,7 @@ import type {
   PlaceOrderInput,
   PreviewOrderInput,
 } from "@/lib/schemas/commerce";
-import { prisma } from "@/server/db";
+import { DB_TX_OPTIONS, prisma } from "@/server/db";
 import { DomainError } from "@/server/domain/errors";
 import {
   calculateCartEtaMinutes,
@@ -23,12 +23,16 @@ import {
   resolveUserCoordinates,
 } from "@/server/domain/eta";
 import {
+  areRecipientsEquivalent,
   assertDishAllowed,
   assertHighValueConfirmed,
   assertRestaurantOpen,
+  buildRecipientFromRecord,
   computeCartHash,
+  formatRecipientSummary,
   getSafetyWarningsForUser,
   requiresHighValueConfirmation,
+  resolveRecipientContext,
 } from "@/server/domain/guardrails";
 import {
   computeOrderState,
@@ -56,8 +60,13 @@ function formatOrderItems(items: OrderItem[]) {
 
 function formatOrderSummary(
   order: Order & { restaurant: Restaurant; items: OrderItem[] },
-  state: ReturnType<typeof computeOrderState>
+  state: ReturnType<typeof computeOrderState>,
+  accountUser: User
 ) {
+  const recipient = buildRecipientFromRecord(order, {
+    diet: accountUser.diet as Diet,
+    allergens: accountUser.allergens,
+  });
   return {
     order_id: order.id,
     status: state.status,
@@ -75,6 +84,7 @@ function formatOrderSummary(
     ...etaTransparencyMeta(),
     eta_remaining_minutes: state.eta_remaining_minutes,
     delivery_address: order.deliveryAddress,
+    recipient,
     high_value_confirmed: order.highValueConfirmed,
     can_cancel: state.can_cancel,
     display_timezone: APP_TIMEZONE,
@@ -118,6 +128,23 @@ export async function previewOrder(
 
     assertRestaurantOpen(cart.restaurant);
 
+    const accountGuardrail = {
+      diet: freshUser.diet as Diet,
+      allergens: freshUser.allergens,
+    };
+    const currentRecipient = buildRecipientFromRecord(cart, accountGuardrail);
+    const targetRecipient = input.recipient
+      ? resolveRecipientContext({
+          accountUser: accountGuardrail,
+          recipient: input.recipient,
+          requireConfirmed: true,
+        })
+      : resolveRecipientContext({
+          accountUser: accountGuardrail,
+          recipient: currentRecipient,
+          requireConfirmed: true,
+        });
+
     for (const item of cart.items) {
       assertDishAllowed(
         {
@@ -129,10 +156,37 @@ export async function previewOrder(
           price: item.dish.price,
         },
         {
-          diet: freshUser.diet as Diet,
-          allergens: freshUser.allergens,
+          diet: targetRecipient.diet,
+          allergens: targetRecipient.allergens,
         }
       );
+    }
+
+    // If preview explicitly changed recipient and every item passed validation,
+    // persist it on the cart so subsequent place_order matches consistently.
+    let activeCartVersion = cart.version;
+    if (!areRecipientsEquivalent(currentRecipient, targetRecipient)) {
+      const updatedCart = await tx.cart.update({
+        where: { id: cart.id },
+        data: {
+          recipientType: targetRecipient.type === "other" ? "other" : "self",
+          recipientName:
+            targetRecipient.type === "other" ? targetRecipient.name : null,
+          recipientDiet:
+            targetRecipient.type === "other" ? targetRecipient.diet : null,
+          recipientAllergens:
+            targetRecipient.type === "other"
+              ? [...targetRecipient.allergens]
+              : [],
+          recipientAllergiesConfirmed:
+            targetRecipient.type === "other"
+              ? targetRecipient.allergies_confirmed
+              : true,
+          version: { increment: 1 },
+        },
+        select: { version: true },
+      });
+      activeCartVersion = updatedCart.version;
     }
 
     const userCoords = resolveUserCoordinates(freshUser);
@@ -168,7 +222,7 @@ export async function previewOrder(
     const confirmation = await createOrderConfirmation(tx, {
       userId: freshUser.id,
       cartId: cart.id,
-      cartVersion: cart.version,
+      cartVersion: activeCartVersion,
       restaurantId: cart.restaurant.id,
       items: items.map((i) => ({
         dishId: i.dish_id,
@@ -179,12 +233,20 @@ export async function previewOrder(
       deliveryFeeInr,
       totalInr,
       deliveryAddress,
+      recipient: targetRecipient,
       now,
     });
 
     const requiresHighValue = requiresHighValueConfirmation(totalInr);
-    const { safety_warnings } = getSafetyWarningsForUser(freshUser.allergens);
+    const { safety_warnings } = getSafetyWarningsForUser(
+      targetRecipient.allergens
+    );
     const warnings: string[] = [...safety_warnings];
+    if (targetRecipient.type === "other") {
+      warnings.push(
+        `Ordering for ${formatRecipientSummary(targetRecipient)}. Account owner's saved dietary profile was not applied to this order.`
+      );
+    }
 
     if (requiresHighValue) {
       warnings.push(
@@ -226,11 +288,12 @@ export async function previewOrder(
       eta_basis: userCoords.eta_basis,
       ...etaTransparencyMeta(),
       delivery_address: deliveryAddress,
+      recipient: targetRecipient,
       requires_high_value_confirmation: requiresHighValue,
       warnings,
       next_step: nextStep,
     };
-  });
+  }, DB_TX_OPTIONS);
 }
 
 export async function placeOrder(
@@ -308,7 +371,26 @@ export async function placeOrder(
       );
     }
 
-    // 4. Verify cart version & recomputed canonical cartHash against current DB prices
+    // 4. Verify cart version, recipient, & recomputed canonical cartHash against current DB prices
+    const accountGuardrail = {
+      diet: freshUser.diet as Diet,
+      allergens: freshUser.allergens,
+    };
+    const confirmationRecipient = resolveRecipientContext({
+      accountUser: accountGuardrail,
+      recipient: buildRecipientFromRecord(confirmation, accountGuardrail),
+      requireConfirmed: true,
+    });
+    const cartRecipient = buildRecipientFromRecord(cart, accountGuardrail);
+
+    if (!areRecipientsEquivalent(confirmationRecipient, cartRecipient)) {
+      throw new DomainError(
+        "CART_CHANGED",
+        "The order recipient has changed since preview_order was called. Please preview the order again.",
+        409
+      );
+    }
+
     const userCoords = resolveUserCoordinates(freshUser);
     const travel = calculateTravelMetrics(userCoords, {
       lat: cart.restaurant.lat,
@@ -333,6 +415,7 @@ export async function placeOrder(
       subtotalInr,
       deliveryFeeInr,
       totalInr,
+      recipient: confirmationRecipient,
     });
 
     if (
@@ -348,7 +431,7 @@ export async function placeOrder(
       );
     }
 
-    // 5. Re-run ALL backend guardrails (restaurant open, diet, allergens)
+    // 5. Re-run ALL backend guardrails (restaurant open, recipient diet & allergens)
     assertRestaurantOpen(cart.restaurant);
     for (const item of cart.items) {
       assertDishAllowed(
@@ -361,8 +444,8 @@ export async function placeOrder(
           price: item.dish.price,
         },
         {
-          diet: freshUser.diet as Diet,
-          allergens: freshUser.allergens,
+          diet: confirmationRecipient.diet,
+          allergens: confirmationRecipient.allergens,
         }
       );
     }
@@ -418,6 +501,23 @@ export async function placeOrder(
         deliveryAddress,
         deliveryLat: userCoords.lat,
         deliveryLng: userCoords.lng,
+        recipientType: confirmationRecipient.type === "other" ? "other" : "self",
+        recipientName:
+          confirmationRecipient.type === "other"
+            ? confirmationRecipient.name
+            : null,
+        recipientDiet:
+          confirmationRecipient.type === "other"
+            ? confirmationRecipient.diet
+            : null,
+        recipientAllergens:
+          confirmationRecipient.type === "other"
+            ? [...confirmationRecipient.allergens]
+            : [],
+        recipientAllergiesConfirmed:
+          confirmationRecipient.type === "other"
+            ? confirmationRecipient.allergies_confirmed
+            : true,
         highValueConfirmed: requiresHighValueConfirmation(totalInr)
           ? input.confirm_high_value
           : false,
@@ -447,6 +547,11 @@ export async function placeOrder(
       where: { id: cart.id },
       data: {
         restaurantId: null,
+        recipientType: "self",
+        recipientName: null,
+        recipientDiet: null,
+        recipientAllergens: [],
+        recipientAllergiesConfirmed: true,
         version: { increment: 1 },
       },
     });
@@ -455,9 +560,10 @@ export async function placeOrder(
     return {
       kind: "created" as const,
       order,
+      recipient: confirmationRecipient,
       etaBasis: userCoords.eta_basis,
     };
-  });
+  }, DB_TX_OPTIONS);
 
   if (result.kind === "expired") {
     throw new DomainError(
@@ -468,7 +574,7 @@ export async function placeOrder(
     );
   }
 
-  const { order, etaBasis } = result;
+  const { order, etaBasis, recipient } = result;
   return {
     order_id: order.id,
     status: "PLACED" as const,
@@ -485,6 +591,7 @@ export async function placeOrder(
     eta_basis: etaBasis,
     ...etaTransparencyMeta(),
     delivery_address: order.deliveryAddress,
+    recipient,
     high_value_confirmed: order.highValueConfirmed,
     display_timezone: APP_TIMEZONE,
     placed_at: order.placedAt.toISOString(),
@@ -521,7 +628,7 @@ export async function listOrders(
       });
     }
 
-    results.push(formatOrderSummary(order, state));
+    results.push(formatOrderSummary(order, state, user));
   }
 
   return {
@@ -568,7 +675,7 @@ export async function trackOrder(
     });
   }
 
-  return formatOrderSummary(order, state);
+  return formatOrderSummary(order, state, user);
 }
 
 export async function cancelOrder(
@@ -645,7 +752,7 @@ export async function cancelOrder(
       cancelledAt: now,
       reason,
     };
-  });
+  }, DB_TX_OPTIONS);
 
   if (outcome.kind === "already_cancelled") {
     throw new DomainError(

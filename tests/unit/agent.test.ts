@@ -52,6 +52,14 @@ const emptyCart: CartSnapshot = {
   exceeds_user_budget: false,
   unverified_allergens: ["fish"],
   safety_warnings: [],
+  recipient: {
+    type: "self",
+    name: null,
+    diet: "veg",
+    allergens: ["fish"],
+    allergies_confirmed: true,
+    uses_account_profile: true,
+  },
   cart_version: 0,
   has_active_confirmation: false,
 };

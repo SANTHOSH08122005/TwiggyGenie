@@ -4,7 +4,11 @@ import {
   CONFIRMATION_ID_PREFIX,
   CONFIRMATION_TTL_SECONDS,
 } from "@/lib/constants";
-import { computeCartHash, requiresHighValueConfirmation } from "@/server/domain/guardrails";
+import {
+  computeCartHash,
+  requiresHighValueConfirmation,
+  type ResolvedRecipient,
+} from "@/server/domain/guardrails";
 
 export function generateConfirmationId(): string {
   return `${CONFIRMATION_ID_PREFIX}${crypto.randomBytes(24).toString("base64url")}`;
@@ -58,6 +62,7 @@ export async function createOrderConfirmation(
     deliveryFeeInr: number;
     totalInr: number;
     deliveryAddress: string;
+    recipient?: ResolvedRecipient;
     now?: Date;
   }
 ) {
@@ -70,10 +75,12 @@ export async function createOrderConfirmation(
     subtotalInr: params.subtotalInr,
     deliveryFeeInr: params.deliveryFeeInr,
     totalInr: params.totalInr,
+    recipient: params.recipient,
   });
 
   await supersedePendingConfirmations(tx, params.userId);
 
+  const isOther = params.recipient?.type === "other";
   const confirmation = await tx.orderConfirmation.create({
     data: {
       id: generateConfirmationId(),
@@ -86,6 +93,13 @@ export async function createOrderConfirmation(
       deliveryFeeInr: params.deliveryFeeInr,
       totalInr: params.totalInr,
       deliveryAddress: params.deliveryAddress,
+      recipientType: isOther ? "other" : "self",
+      recipientName: isOther ? (params.recipient?.name ?? null) : null,
+      recipientDiet: isOther ? (params.recipient?.diet ?? null) : null,
+      recipientAllergens: isOther ? [...(params.recipient?.allergens ?? [])] : [],
+      recipientAllergiesConfirmed: isOther
+        ? params.recipient?.allergies_confirmed === true
+        : true,
       requiresHighValueConfirm: requiresHighValueConfirmation(params.totalInr),
       status: "PENDING",
       expiresAt,

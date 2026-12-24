@@ -63,6 +63,20 @@ const optionalDietQuery = z
   .transform((val) => (val ? normalizeDiet(val) : undefined))
   .pipe(dietSchema.optional());
 
+export const recipientInputSchema = z.object({
+  type: z.enum(["self", "other"]).default("self"),
+  name: z.string().trim().min(1).max(60).optional(),
+  diet: optionalDietQuery,
+  allergens: z
+    .array(z.string().trim().min(1).max(40))
+    .max(20)
+    .optional()
+    .transform((list) => (list ? normalizeAllergens(list) : undefined)),
+  allergies_confirmed: z.boolean().optional(),
+});
+
+export type RecipientInput = z.infer<typeof recipientInputSchema>;
+
 export const restaurantSearchSchema = z
   .object({
     city: optionalCityQuery,
@@ -78,6 +92,7 @@ export const restaurantSearchSchema = z
     spice_min: z.coerce.number().int().min(0).max(5).optional(),
     spice_max: z.coerce.number().int().min(0).max(5).optional(),
     exclude_allergens: excludeAllergensQuery,
+    recipient: recipientInputSchema.optional(),
     sort: z.enum(["rating", "eta", "price", "distance"]).optional(),
     sort_by: z.enum(["rating", "eta", "price", "distance"]).optional(),
     limit: z.coerce.number().int().min(1).max(50).default(10),
@@ -101,6 +116,7 @@ export const restaurantSearchSchema = z
     spice_min: d.spice_min,
     spice_max: d.spice_max,
     exclude_allergens: d.exclude_allergens,
+    recipient: d.recipient,
     sort_by: d.sort_by ?? d.sort ?? "rating",
     limit: d.limit,
   }));
@@ -112,6 +128,7 @@ export const menuQuerySchema = z
     spice_min: z.coerce.number().int().min(0).max(5).optional(),
     spice_max: z.coerce.number().int().min(0).max(5).optional(),
     query: z.string().trim().max(120).optional(),
+    recipient: recipientInputSchema.optional(),
   })
   .refine(
     (d) =>
@@ -127,6 +144,7 @@ export const addToCartSchema = z.object({
   mode: z.enum(["increment", "set"]).default("increment"),
   replace_dish_id: dishIdSchema.optional(),
   replace_cart: z.boolean().default(false),
+  recipient: recipientInputSchema.optional(),
 });
 
 export const updateCartItemSchema = z.object({
@@ -135,6 +153,7 @@ export const updateCartItemSchema = z.object({
 
 export const previewOrderSchema = z.object({
   delivery_address: z.string().trim().min(3).max(240).optional(),
+  recipient: recipientInputSchema.optional(),
 });
 
 export const placeOrderSchema = z.object({

@@ -27,6 +27,157 @@ export interface GuardrailUser {
   allergens: readonly string[];
 }
 
+export interface RecipientSpec {
+  type: "self" | "other";
+  name?: string | null;
+  diet?: Diet | null;
+  allergens?: readonly string[];
+  allergies_confirmed?: boolean;
+}
+
+export interface ResolvedRecipient {
+  type: "self" | "other";
+  name: string | null;
+  diet: Diet;
+  allergens: string[];
+  allergies_confirmed: boolean;
+  uses_account_profile: boolean;
+}
+
+export function normalizeRecipientName(name?: string | null): string | null {
+  const cleaned = name?.replace(/\s+/g, " ").trim();
+  return cleaned ? cleaned.slice(0, 60) : null;
+}
+
+export function areRecipientsEquivalent(
+  a: ResolvedRecipient,
+  b: ResolvedRecipient
+): boolean {
+  return (
+    a.type === b.type &&
+    (a.name ?? "").toLowerCase() === (b.name ?? "").toLowerCase() &&
+    a.diet === b.diet &&
+    JSON.stringify(a.allergens) === JSON.stringify(b.allergens) &&
+    a.allergies_confirmed === b.allergies_confirmed
+  );
+}
+
+/**
+ * Resolves the effective dietary and allergen constraints for the actual
+ * recipient of an order:
+ * - type === "self" (default): ALWAYS enforces the account owner's saved diet
+ *   as a hard floor and unions all saved allergens (cannot loosen/drop).
+ * - type === "other": uses ONLY the recipient's explicitly stated diet and
+ *   allergens (never silently applies the account owner's restrictions, and
+ *   never silently assumes allergies are confirmed).
+ *
+ * When `requireConfirmed` is true (cart mutation, preview, order placement),
+ * an "other" recipient MUST have an explicit `diet` and `allergies_confirmed: true`.
+ */
+export function resolveRecipientContext(params: {
+  accountUser: GuardrailUser;
+  recipient?: RecipientSpec | null;
+  requestedDietFilter?: Diet;
+  extraExcludeAllergens?: readonly string[];
+  requireConfirmed?: boolean;
+}): ResolvedRecipient {
+  const {
+    accountUser,
+    recipient,
+    requestedDietFilter,
+    extraExcludeAllergens = [],
+    requireConfirmed = false,
+  } = params;
+
+  if (!recipient || recipient.type === "self") {
+    return {
+      type: "self",
+      name: null,
+      diet: resolveEffectiveDiet(accountUser.diet, requestedDietFilter),
+      allergens: resolveEffectiveAllergens(
+        accountUser.allergens,
+        extraExcludeAllergens
+      ),
+      allergies_confirmed: true,
+      uses_account_profile: true,
+    };
+  }
+
+  const normalizedName = normalizeRecipientName(recipient.name);
+  const allergiesConfirmed = recipient.allergies_confirmed === true;
+
+  if (requireConfirmed && !recipient.diet) {
+    throw new DomainError(
+      "RECIPIENT_DIET_REQUIRED",
+      `Please specify the dietary preference (veg, jain, eggetarian, or nonveg) for ${normalizedName ?? "the recipient"} before adding items or placing this order.`,
+      422,
+      { recipient_name: normalizedName }
+    );
+  }
+
+  if (requireConfirmed && !allergiesConfirmed) {
+    throw new DomainError(
+      "RECIPIENT_ALLERGIES_REQUIRED",
+      `Please confirm whether ${normalizedName ?? "the recipient"} has any food allergies (or explicitly confirm none) before adding items or placing this order.`,
+      422,
+      { recipient_name: normalizedName }
+    );
+  }
+
+  const baseDiet: Diet = recipient.diet ?? "nonveg";
+  const effectiveDiet = resolveEffectiveDiet(baseDiet, requestedDietFilter);
+  const baseAllergens = normalizeAllergens(recipient.allergens ?? []);
+  const effectiveAllergens = normalizeAllergens([
+    ...baseAllergens,
+    ...extraExcludeAllergens,
+  ]);
+
+  return {
+    type: "other",
+    name: normalizedName,
+    diet: effectiveDiet,
+    allergens: effectiveAllergens,
+    allergies_confirmed: allergiesConfirmed,
+    uses_account_profile: false,
+  };
+}
+
+export function buildRecipientFromRecord(
+  record: {
+    recipientType?: string | null;
+    recipientName?: string | null;
+    recipientDiet?: Diet | null;
+    recipientAllergens?: readonly string[] | null;
+    recipientAllergiesConfirmed?: boolean | null;
+  },
+  accountUser: GuardrailUser
+): ResolvedRecipient {
+  if (!record.recipientType || record.recipientType === "self") {
+    return resolveRecipientContext({ accountUser, recipient: { type: "self" } });
+  }
+  return {
+    type: "other",
+    name: normalizeRecipientName(record.recipientName),
+    diet: (record.recipientDiet as Diet | null) ?? "nonveg",
+    allergens: normalizeAllergens(record.recipientAllergens ?? []),
+    allergies_confirmed: record.recipientAllergiesConfirmed === true,
+    uses_account_profile: false,
+  };
+}
+
+export function formatRecipientSummary(recipient: ResolvedRecipient): string {
+  if (recipient.type === "self") {
+    return `yourself (${recipient.diet}${recipient.allergens.length > 0 ? `, avoid: ${recipient.allergens.join(", ")}` : ", no saved allergens"})`;
+  }
+  const who = recipient.name ?? "someone else";
+  const allergyText = !recipient.allergies_confirmed
+    ? "allergies NOT yet confirmed"
+    : recipient.allergens.length > 0
+      ? `avoid: ${recipient.allergens.join(", ")}`
+      : "no allergies confirmed";
+  return `${who} (${recipient.diet}, ${allergyText})`;
+}
+
 export interface DishEvaluation {
   allowed: boolean;
   diet_blocked: boolean;
@@ -238,19 +389,35 @@ export function computeCartHash(params: {
   subtotalInr: number;
   deliveryFeeInr: number;
   totalInr: number;
+  recipient?: ResolvedRecipient;
 }): string {
   const sortedItems = [...params.items]
     .sort((a, b) => a.dishId.localeCompare(b.dishId))
     .map((item) => [item.dishId, item.quantity, item.unitPrice]);
 
-  const payload = JSON.stringify({
+  const basePayload: Record<string, unknown> = {
     userId: params.userId,
     restaurantId: params.restaurantId,
     items: sortedItems,
     subtotalInr: params.subtotalInr,
     deliveryFeeInr: params.deliveryFeeInr,
     totalInr: params.totalInr,
-  });
+  };
 
-  return crypto.createHash("sha256").update(payload, "utf8").digest("hex");
+  // Include recipient details when ordering for someone else so switching
+  // recipient always invalidates the confirmation hash.
+  if (params.recipient && params.recipient.type === "other") {
+    basePayload.recipient = {
+      type: params.recipient.type,
+      name: params.recipient.name,
+      diet: params.recipient.diet,
+      allergens: params.recipient.allergens,
+      allergies_confirmed: params.recipient.allergies_confirmed,
+    };
+  }
+
+  return crypto
+    .createHash("sha256")
+    .update(JSON.stringify(basePayload), "utf8")
+    .digest("hex");
 }

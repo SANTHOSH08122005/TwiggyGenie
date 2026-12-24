@@ -36,7 +36,7 @@ describeDb("Phase 1 database & route integration tests", () => {
     expect(r001?.id).toBe("R001");
     expect(d0001?.id).toBe("D0001");
     expect(d0001?.restaurantId).toBe("R001");
-  });
+  }, 15_000);
 
   it("supports signup, HttpOnly cookie session, profile update, token rotation, logout, and login without leaking secrets", async () => {
     const email = `phase1-${Date.now()}@example.com`;

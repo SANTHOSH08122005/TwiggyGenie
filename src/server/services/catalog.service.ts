@@ -13,10 +13,10 @@ import {
   resolveUserCoordinates,
 } from "@/server/domain/eta";
 import {
+  buildRecipientFromRecord,
   evaluateDishForUser,
   getSafetyWarningsForUser,
-  resolveEffectiveAllergens,
-  resolveEffectiveDiet,
+  resolveRecipientContext,
 } from "@/server/domain/guardrails";
 import { sanitizeUntrustedText } from "@/server/domain/sanitizer";
 
@@ -32,13 +32,26 @@ export async function searchRestaurants(
     isEvalUser: user.isEvalUser,
   });
 
-  const effectiveDiet = resolveEffectiveDiet(user.diet as Diet, params.diet);
-  const excludedAllergens = resolveEffectiveAllergens(
-    user.allergens,
-    params.exclude_allergens
-  );
-  const { unverified_allergens, safety_warnings } =
+  const recipient = resolveRecipientContext({
+    accountUser: {
+      diet: user.diet as Diet,
+      allergens: user.allergens,
+    },
+    recipient: params.recipient,
+    requestedDietFilter: params.diet,
+    extraExcludeAllergens: params.exclude_allergens,
+    requireConfirmed: false,
+  });
+  const effectiveDiet = recipient.diet;
+  const excludedAllergens = recipient.allergens;
+  const { unverified_allergens, safety_warnings: baseWarnings } =
     getSafetyWarningsForUser(excludedAllergens);
+  const safety_warnings = [...baseWarnings];
+  if (recipient.type === "other" && !recipient.allergies_confirmed) {
+    safety_warnings.push(
+      `Recipient allergies for ${recipient.name ?? "the recipient"} have not been confirmed yet. Ask about any food allergies (or explicit confirmation of none) before adding items or placing an order.`
+    );
+  }
 
   const restaurants = await prisma.restaurant.findMany({
     where: {
@@ -203,6 +216,7 @@ export async function searchRestaurants(
     effective_diet: effectiveDiet,
     excluded_allergens: excludedAllergens,
     unverified_allergens,
+    recipient,
     eta_basis: userCoords.eta_basis,
     ...etaTransparencyMeta(),
     safety_warnings,
@@ -247,9 +261,22 @@ export async function getRestaurantMenu(
     lng: restaurant.lng,
   });
 
-  const { unverified_allergens, safety_warnings } = getSafetyWarningsForUser(
-    user.allergens
-  );
+  const recipient = resolveRecipientContext({
+    accountUser: {
+      diet: user.diet as Diet,
+      allergens: user.allergens,
+    },
+    recipient: params.recipient,
+    requireConfirmed: false,
+  });
+  const { unverified_allergens, safety_warnings: baseWarnings } =
+    getSafetyWarningsForUser(recipient.allergens);
+  const safety_warnings = [...baseWarnings];
+  if (recipient.type === "other" && !recipient.allergies_confirmed) {
+    safety_warnings.push(
+      `Recipient allergies for ${recipient.name ?? "the recipient"} have not been confirmed yet. Ask about any food allergies (or explicit confirmation of none) before adding items or placing an order.`
+    );
+  }
   const normalizedQuery = params.query?.toLowerCase();
 
   const dishes = restaurant.dishes
@@ -260,8 +287,8 @@ export async function getRestaurantMenu(
           jainFriendly: dish.jainFriendly,
           allergens: dish.allergens,
         },
-        userDiet: user.diet as Diet,
-        userAllergens: user.allergens,
+        userDiet: recipient.diet,
+        userAllergens: recipient.allergens,
       });
       const estimatedEta = calculateDishEtaMinutes(
         dish.prepMinutes,
@@ -319,10 +346,11 @@ export async function getRestaurantMenu(
       delivery_fee_inr: travel.delivery_fee_inr,
     },
     user_constraints: {
-      diet: user.diet as Diet,
-      allergens: user.allergens,
+      diet: recipient.diet,
+      allergens: recipient.allergens,
       unverified_allergens,
     },
+    recipient,
     eta_basis: userCoords.eta_basis,
     ...etaTransparencyMeta(),
     safety_warnings,

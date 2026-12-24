@@ -164,7 +164,7 @@ Configure these in `.env` (for local development) or your hosting provider's sec
 
 ## Database Migrations & Seeding
 
-The project uses three committed Prisma migrations under `prisma/migrations/` (including `rate_limit_buckets` for shared rate limiting):
+The project uses four committed Prisma migrations under `prisma/migrations/` (including `rate_limit_buckets` for shared rate limiting and additive recipient columns on `carts`, `order_confirmations`, and `orders`):
 
 - Apply migrations in development:
   ```bash
@@ -236,10 +236,10 @@ npm run eval -- --limit=3
 | Check | Result | Details |
 |---|---|---|
 | Typecheck (`npm run typecheck`) | **PASS** | `tsc --noEmit` exited `0` |
-| Unit tests (`npm run test:unit`) | **PASS** | `13/13` test files, **100/100** tests passed |
-| Integration tests (`npm run test:integration`) | **PASS** | `6/6` test files, **30/30** tests passed |
+| Unit tests (`npm run test:unit`) | **PASS** | `14/14` test files, **105/105** tests passed |
+| Integration tests (`npm run test:integration` via `npm test`) | **PASS** | `7/7` integration files, **34/34** tests passed (`139/139` total across unit + integration) |
 | Production build (`npm run build`) | **PASS** | Next.js `15.5.31` with `postcss@8.5.35`, `14/14` static pages |
-| Full evaluation (`npm run eval`) | **PASS** | **40/40 (100%)** intents passed (details below) |
+| Full evaluation (`npm run eval`) | **PASS (0 task/safety failures)** | Latest run: **38/40 (95%)** — `2` upstream Gemini Free Tier `429` provider failures (`#26`, `#27`), `0` task failures, `0` safety violations, `0` grounding warnings. Previous baseline: **40/40 (100%)** ([`eval-2026-12-23T05-31-51-207Z.md`](evals/results/eval-2026-12-23T05-31-51-207Z.md)) |
 
 ### Evaluation Results
 
@@ -269,7 +269,7 @@ Latest verified full evaluation report: [`evals/results/eval-2026-12-23T05-31-51
 
 ## Security & Safety Features
 
-- **Backend-Enforced Dietary & Allergen Guardrails**: Diet floors (`veg`, `jain`, `eggetarian`, `nonveg`), allergen exclusions, and closed-restaurant blocks are enforced in backend services and re-checked atomically at `place_order` — never left to the LLM prompt alone.
+- **Backend-Enforced Recipient-Aware Dietary & Allergen Guardrails**: By default (`recipient.type: "self"`), diet floors (`veg`, `jain`, `eggetarian`, `nonveg`) and allergen exclusions from the account owner's saved profile are enforced strictly and cannot be loosened. When ordering for someone else (`recipient.type: "other"`), the backend does **not** apply the account owner's restrictions or silently assume no allergies — it requires the recipient's explicit `diet` and `allergies_confirmed: true` before `add_to_cart`, `preview_order`, or `place_order`, persists recipient context on `Cart`/`OrderConfirmation`/`Order`, binds `confirmation_id` hashes to the recipient, rejects unsafe mid-cart recipient switches (`RECIPIENT_CART_CONFLICT`), and never modifies the saved account profile. Closed-restaurant blocks remain enforced for all recipients.
 - **Order Confirmation Security**: Every order requires a `preview_order` call that issues an expiring (10-minute), user-bound, cart-bound, single-use `confirmation_id`. Cart mutations or profile diet/allergen/address edits invalidate pending confirmations. Orders above ₹2,000 require separate explicit high-value approval (`confirm_high_value: true`).
 - **Prompt Injection Defense**: Merchant descriptions are separated and explicitly labelled as untrusted data (`untrusted_description`) so embedded merchant instructions are treated strictly as data.
 - **Runtime Data Grounding**: Agent responses are validated against actual MCP tool outputs to catch invented restaurant/dish IDs, price mismatches, and rating mismatches (preserving exact decimal ratings and duplicate dish variants).

@@ -144,6 +144,21 @@ export function CartPanel({
         </div>
       </div>
 
+      {cart && !cart.is_empty && cart.recipient?.type === "other" && (
+        <div className="border-b border-amber-200 bg-amber-50 px-5 py-2 text-xs font-medium text-amber-900">
+          Ordering for{" "}
+          <span className="font-bold">
+            {cart.recipient.name ?? "someone else"}
+          </span>{" "}
+          · {cart.recipient.diet} ·{" "}
+          {cart.recipient.allergens.length > 0
+            ? `avoid: ${cart.recipient.allergens.join(", ")}`
+            : cart.recipient.allergies_confirmed
+              ? "no allergies confirmed"
+              : "allergies unconfirmed"}
+        </div>
+      )}
+
       <div className="nice-scroll flex-1 overflow-y-auto px-5 py-4">
         {loading && !cart ? (
           <div className="space-y-3">
